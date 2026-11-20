@@ -5,9 +5,11 @@
 //
 // The source lists mirror core/src/CMakeLists.txt; keep the two in step.
 
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:code_assets/code_assets.dart';
+import 'package:crypto/crypto.dart';
 import 'package:hooks/hooks.dart';
 import 'package:logging/logging.dart';
 import 'package:native_toolchain_c/native_toolchain_c.dart';
@@ -106,11 +108,52 @@ void main(List<String> args) async {
         ]);
     }
 
+    final logger = Logger('')
+      ..level = Level.ALL
+      ..onRecord.listen((record) => print(record.message));
+    final includes = [src.toFilePath(), shim.toFilePath()];
+
+    // The hook runner reruns this hook when PATH, HOME or TMPDIR changes, so
+    // a command from another shell reruns it, and a full compile takes about
+    // 40 s. The output directory depends only on the build config, and the
+    // hook runner does not clear it, so the library of the last build is
+    // still there. Reuse it if nothing that the build reads has changed.
+    final dependencies = {
+      for (final source in sources) Uri.file(source),
+      for (final include in includes)
+        for (final entity in Directory(include).listSync(recursive: true))
+          if (entity is File) entity.uri,
+    };
+    final linkMode = _linkMode(input.config.code.linkModePreference);
+    final library = input.outputDirectory.resolve(
+      targetOS.libraryFileName('cnativeapi', linkMode),
+    );
+    final stamp = File.fromUri(
+      input.outputDirectory.resolve('cnativeapi.stamp'),
+    );
+    final key = await _buildKey(input, dependencies, flags, libraries);
+    if (File.fromUri(library).existsSync() &&
+        stamp.existsSync() &&
+        stamp.readAsStringSync() == key) {
+      logger.info('Inputs unchanged, reusing ${library.toFilePath()}');
+      output.assets.code.add(
+        CodeAsset(
+          package: input.packageName,
+          name: 'cnativeapi.dart',
+          file: library,
+          linkMode: linkMode,
+        ),
+      );
+      output.dependencies.addAll(dependencies);
+      return;
+    }
+    if (stamp.existsSync()) stamp.deleteSync();
+
     final builder = CBuilder.library(
       name: 'cnativeapi',
       assetName: 'cnativeapi.dart',
       sources: sources,
-      includes: [src.toFilePath(), shim.toFilePath()],
+      includes: includes,
       frameworks: frameworks,
       libraries: libraries,
       libraryDirectories: libraryDirectories,
@@ -121,14 +164,53 @@ void main(List<String> args) async {
       // libc++_shared.so. Keep the NDK runtime inside our Android library.
       cppLinkStdLib: targetOS == OS.android ? 'c++_static' : null,
     );
-    await builder.run(
-      input: input,
-      output: output,
-      logger: Logger('')
-        ..level = Level.ALL
-        ..onRecord.listen((record) => print(record.message)),
-    );
+    await builder.run(input: input, output: output, logger: logger);
+    stamp.writeAsStringSync(key);
   });
+}
+
+/// The link mode that [CBuilder] picks for [preference].
+LinkMode _linkMode(LinkModePreference preference) =>
+    preference == LinkModePreference.dynamic ||
+        preference == LinkModePreference.preferDynamic
+    ? DynamicLoadingBundled()
+    : StaticLinking();
+
+/// A hash of everything the build reads: the contents of [dependencies] and
+/// of the compiled hook (this code and the native_toolchain_c version), the
+/// build config, the flags and libraries (pkg-config output on Linux), and
+/// the compiler version.
+Future<String> _buildKey(
+  BuildInput input,
+  Set<Uri> dependencies,
+  List<String> flags,
+  List<String> libraries,
+) async {
+  final files = [
+    for (final uri in dependencies) uri.toFilePath(),
+    Platform.script.toFilePath(),
+  ]..sort();
+  final lines = [
+    jsonEncode(input.config.json),
+    jsonEncode(flags),
+    jsonEncode(libraries),
+    await _compilerVersion(input.config.code.cCompiler?.compiler),
+    for (final path in files)
+      '$path\t${sha256.convert(File(path).readAsBytesSync())}',
+  ];
+  return sha256.convert(utf8.encode(lines.join('\n'))).toString();
+}
+
+/// The `--version` output of [compiler]. MSVC has no such option, so on
+/// Windows this is empty; the compiler path in the config names the version.
+Future<String> _compilerVersion(Uri? compiler) async {
+  if (compiler == null || Platform.isWindows) return '';
+  try {
+    final result = await Process.run(compiler.toFilePath(), ['--version']);
+    return '${result.stdout}';
+  } on ProcessException {
+    return '';
+  }
 }
 
 /// Compiles every source as Objective-C++ under ARC. The flags come after the
