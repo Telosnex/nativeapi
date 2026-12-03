@@ -180,21 +180,23 @@ LinkMode _linkMode(LinkModePreference preference) =>
 /// of the compiled hook (this code and the native_toolchain_c version), the
 /// build config, the flags and libraries (pkg-config output on Linux), and
 /// the compiler version.
+///
+/// The compiled hook is in the project's .dart_tool/, so the key uses its
+/// contents and not its path. Then a copy of the project at another path
+/// reuses the build.
 Future<String> _buildKey(
   BuildInput input,
   Set<Uri> dependencies,
   List<String> flags,
   List<String> libraries,
 ) async {
-  final files = [
-    for (final uri in dependencies) uri.toFilePath(),
-    Platform.script.toFilePath(),
-  ]..sort();
+  final files = [for (final uri in dependencies) uri.toFilePath()]..sort();
   final lines = [
     jsonEncode(input.config.json),
     jsonEncode(flags),
     jsonEncode(libraries),
     await _compilerVersion(input.config.code.cCompiler?.compiler),
+    'hook\t${sha256.convert(File.fromUri(Platform.script).readAsBytesSync())}',
     for (final path in files)
       '$path\t${sha256.convert(File(path).readAsBytesSync())}',
   ];
