@@ -58,6 +58,9 @@ void main(List<String> args) async {
     final libraries = <String>[];
     final libraryDirectories = <String>[];
     var frameworks = <String>[];
+    // On Linux, set when pkg-config failed and the flags come from the last
+    // build. Then only an unchanged build can be reused.
+    StateError? pkgConfigError;
     switch (targetOS) {
       case OS.macOS:
         flags.addAll(_objectiveCpp);
@@ -77,9 +80,11 @@ void main(List<String> args) async {
         flags.addAll(_objectiveCpp);
         frameworks = ['UIKit', 'Foundation', 'CoreGraphics'];
       case OS.linux:
-        flags.addAll(await _pkgConfig(['--cflags', ..._linuxPackages]));
+        final pkgConfig = await _linuxPkgConfig(input.outputDirectory);
+        pkgConfigError = pkgConfig.error;
+        flags.addAll(pkgConfig.cflags);
         // Libraries go after the sources, where --as-needed keeps them.
-        for (final flag in await _pkgConfig(['--libs', ..._linuxPackages])) {
+        for (final flag in pkgConfig.libs) {
           if (flag.startsWith('-l')) {
             libraries.add(flag.substring(2));
           } else if (flag.startsWith('-L')) {
@@ -147,6 +152,7 @@ void main(List<String> args) async {
       output.dependencies.addAll(dependencies);
       return;
     }
+    if (pkgConfigError != null) throw pkgConfigError;
     if (stamp.existsSync()) stamp.deleteSync();
 
     final builder = CBuilder.library(
@@ -254,8 +260,63 @@ List<String> _list(Uri src, String dir, String extension) {
   ]..sort();
 }
 
+/// The pkg-config flags for [_linuxPackages].
+class _LinuxPkgConfig {
+  _LinuxPkgConfig(this.cflags, this.libs, [this.error]);
+
+  final List<String> cflags;
+  final List<String> libs;
+
+  /// Set when pkg-config failed and [cflags] and [libs] come from the last
+  /// build.
+  final StateError? error;
+}
+
+/// The pkg-config flags for [_linuxPackages]. Each success is saved in
+/// [outputDirectory]. When pkg-config fails, returns the saved flags with the
+/// error, so a cached build can be reused on a machine without the GTK 3, X11
+/// and Xi development packages, such as a CI runner that restores the hook
+/// cache. A build that has to compile still needs the packages.
+Future<_LinuxPkgConfig> _linuxPkgConfig(Uri outputDirectory) async {
+  final saved = File.fromUri(outputDirectory.resolve('cnativeapi.pkgconfig'));
+  try {
+    final pkgConfig = _LinuxPkgConfig(
+      await _pkgConfig(['--cflags', ..._linuxPackages]),
+      await _pkgConfig(['--libs', ..._linuxPackages]),
+    );
+    saved.writeAsStringSync(
+      jsonEncode({'cflags': pkgConfig.cflags, 'libs': pkgConfig.libs}),
+    );
+    return pkgConfig;
+  } on StateError catch (error) {
+    if (!saved.existsSync()) rethrow;
+    final Object? json;
+    try {
+      json = jsonDecode(saved.readAsStringSync());
+    } on FormatException {
+      throw error;
+    }
+    if (json is! Map || json['cflags'] is! List || json['libs'] is! List) {
+      rethrow;
+    }
+    return _LinuxPkgConfig(
+      [for (final flag in json['cflags'] as List) '$flag'],
+      [for (final flag in json['libs'] as List) '$flag'],
+      error,
+    );
+  }
+}
+
 Future<List<String>> _pkgConfig(List<String> args) async {
-  final result = await Process.run('pkg-config', args);
+  final ProcessResult result;
+  try {
+    result = await Process.run('pkg-config', args);
+  } on ProcessException catch (error) {
+    throw StateError(
+      'pkg-config is not installed; install it and the GTK 3, X11 and Xi '
+      'development packages.\n${error.message}',
+    );
+  }
   if (result.exitCode != 0) {
     throw StateError(
       'pkg-config ${args.join(' ')} failed; install the GTK 3, X11 and Xi '
